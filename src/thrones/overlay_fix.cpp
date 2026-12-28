@@ -372,81 +372,60 @@ static __declspec(naked) void loop_pop_11() {
 //   - neighbour step: stepCost[b] (graph+0x37C, 256 dwords), b = byte s of the hex record,
 //     taken only if (b & mask) == mask (mask = byte at graph+0x7BC)
 //   - crossing between two type-5 hexes (word +6, top nibble 5): 0x1F4 = 500
-// So from a hex on the goal's landmass the remaining cost is at least
-//   min( minStep * hexDistance(hex, goal),  500 + minStep * hexDistance(nearest type-5, goal) )
-// That is added to the game's own value. It never overestimates and it is 0 at the goal, so A*
-// still returns the cheapest route: the same cost as vanilla, so the same red/yellow
-// (equal-cost alternatives may be drawn along a different line).
-// The map layout is checked at runtime; if anything does not match, the guide stays off.
+// Step type C0 costs 0 (41k steps on the map), so no "cheapest step x distance" bound exists.
+// Instead, for a few landmark hexes far apart, a background thread computes the cheapest cost
+// from the landmark to every hex and from every hex to the landmark, over exactly those edges
+// (crossings through a hub at 500, never above the game's). By the triangle inequality,
+//   cost(hex -> goal) >= d(L, goal) - d(L, hex)   and   >= d(hex, L) - d(goal, L)
+// for every landmark L; the largest of these is added to the game's own value wherever that value
+// equals the game's value at the goal (it is 0x7FFFFFFF everywhere in the logs). It never overestimates and it is 0 at the goal, so A* still returns the
+// cheapest route: the same cost as vanilla, so the same red/yellow (equal-cost alternatives may
+// be drawn along a different line). The tables are rebuilt if the map's hex data changes
+// (checked at every drag start); until they are ready, searches run as vanilla.
 // Switches (game folder): twdll_arrow_exact_off.txt = vanilla search,
 //                         twdll_arrow_verify.txt   = run every hover check both ways, log diffs.
 // ---------------------------------------------------------------------------
 static constexpr uintptr_t FN_HEUR = 0x10B97020; // __thiscall(graph, int idx, int target), ret 8
 typedef int(__thiscall *Heur_t)(void *graph, int idx, int target);
 static uintptr_t g_orig_heur = 0;
-static constexpr uintptr_t FN_HEX_DIST = 0x10B97320; // __cdecl int(coordA, coordB), coord = y<<16 | x
-typedef int(__cdecl *HexDist_t)(uint32_t a, uint32_t b);
-static uintptr_t g_hex_dist = 0;
 static volatile DWORD g_guideThread = 0; // thread inside one of the three verified loops
 static volatile DWORD g_guideWant = 0;   // thread of an arrow / hover check that wants it
 static bool g_guideOn = true;
 static bool g_guideVerify = false;
 static LONG s_searchSerial = 0;
 
+// Landmark tables for one graph (one movement type). Built once in the background.
+static constexpr int kLand = 6;
+static constexpr uint32_t kInf = 0xFFFFFFFFu;
 struct GuideGraph {
-    const char *graph;
-    const uint8_t *recs;
-    uint32_t width, count;
-    uint8_t mask;
-    uint32_t tableSum;
-    int layout;  // 0 = odd columns shifted down, 1 = even columns shifted down
-    int minStep;
-    bool ok;
-    LONG serial; // search this state was checked for
-    int *portalQ;
-    int *portalR;
-    uint32_t portals;
-    char info[200];  // step classes for the log
-    int target;      // cached per target:
-    int targetQ, targetR, targetZone, portalBound;
+    const char *graph;      // the game's graph object
+    const uint8_t *recs;    // hex records, 8 bytes each
+    uint32_t count;         // hexes
+    uint8_t mask;           // graph+0x7BC at build time
+    uint32_t tableSum;      // step table hash at build time
+    uint32_t recsSum;       // hash of the live hex records when last compared
+    uint8_t *snap;          // "cheapest ever seen" copy of the hex records; the tables are built on it
+    int step[256];          // step table copy
+    int off[12];            // neighbour offsets copy, [parity * 6 + dir]
+    uint32_t *tab;          // per hex, 2*kLand values side by side (one cache line):
+                            //   [v*12 + k]     = cheapest cost landmark k -> v (kInf: unreachable)
+                            //   [v*12 + 6 + k] = cheapest cost v -> landmark k
+    volatile LONG version;  // bumped whenever snap gets cheaper
+    uint32_t land[kLand];
+    volatile LONG state;    // 0 empty, 1 building, 2 ready, 3 failed
+    LONG serial;            // search this entry was checked for
+    int target;             // cached per target:
+    uint32_t tF[kLand], tB[kLand];
+    int targetZone;         // the game's heuristic value at the goal
+    char info[200];         // step classes for the log
 };
-static GuideGraph s_ggs[4] = {}; // one per graph (unit / movement type), reused
-static GuideGraph *s_cur = &s_ggs[0];
-static unsigned s_ggNext = 0;
+static GuideGraph s_ggs[2] = {};
+static GuideGraph *s_cur = nullptr;
+static HANDLE s_buildThread = nullptr;
+static volatile LONG s_buildAbort = 0;
 static LONG s_guideLogs = 0;
 static LONG s_guideUsed = 0, s_guideCalls = 0, s_guideSample = 0, s_guideRaw = 0;
 static LONG s_verifyRuns = 0, s_verifyDiffs = 0, s_verifyFloatDiffs = 0;
-
-static inline int iabs(int v) {
-    return v < 0 ? -v : v;
-}
-
-static inline void to_cube(int layout, uint32_t idx, uint32_t w, int &q, int &r) {
-    const int x = static_cast<int>(idx % w), y = static_cast<int>(idx / w);
-    q = x;
-    r = layout == 0 ? y - (x - (x & 1)) / 2 : y - (x + (x & 1)) / 2;
-}
-
-static inline int cube_dist(int q1, int r1, int q2, int r2) {
-    const int dq = q1 - q2, dr = r1 - r2;
-    return (iabs(dq) + iabs(dr) + iabs(dq + dr)) / 2;
-}
-
-static bool same_set(const int *got, const int *want) {
-    bool used[6] = {};
-    for (int i = 0; i < 6; ++i) {
-        bool found = false;
-        for (int j = 0; j < 6; ++j)
-            if (!used[j] && got[j] == want[i]) {
-                used[j] = true;
-                found = true;
-                break;
-            }
-        if (!found)
-            return false;
-    }
-    return true;
-}
 
 static uint32_t table_sum(const char *g) {
     const uint32_t *t = reinterpret_cast<const uint32_t *>(g + 0x37C);
@@ -456,158 +435,433 @@ static uint32_t table_sum(const char *g) {
     return s;
 }
 
-// Full check of one graph. Plain data only (SEH). Returns a reason string, or nullptr if usable.
-static const char *guide_setup_inner(GuideGraph &e, const char *g) {
+static uint32_t recs_sum(const uint8_t *recs, uint32_t count) {
+    const uint32_t *p = reinterpret_cast<const uint32_t *>(recs);
+    uint32_t h = 2166136261u;
+    for (size_t i = 0, n = static_cast<size_t>(count) * 2; i < n; ++i)
+        h = (h ^ p[i]) * 16777619u;
+    return h;
+}
+
+static inline bool is_crossing(const uint8_t *recs, uint32_t v) {
+    return (*reinterpret_cast<const uint16_t *>(recs + static_cast<size_t>(v) * 8 + 6) & 0xF000) == 0x5000;
+}
+
+// Indexed binary min-heap over node ids (0..n, n = the crossing hub).
+struct MinHeap {
+    uint32_t *node;
+    uint32_t *pos; // kInf = not in heap
+    uint32_t size;
+    const uint32_t *key;
+};
+static void heap_up(MinHeap &h, uint32_t i) {
+    const uint32_t v = h.node[i];
+    while (i > 0) {
+        const uint32_t p = (i - 1) / 2;
+        if (h.key[h.node[p]] <= h.key[v])
+            break;
+        h.node[i] = h.node[p];
+        h.pos[h.node[i]] = i;
+        i = p;
+    }
+    h.node[i] = v;
+    h.pos[v] = i;
+}
+static void heap_down(MinHeap &h, uint32_t i) {
+    const uint32_t v = h.node[i];
+    for (;;) {
+        uint32_t c = 2 * i + 1;
+        if (c >= h.size)
+            break;
+        if (c + 1 < h.size && h.key[h.node[c + 1]] < h.key[h.node[c]])
+            ++c;
+        if (h.key[h.node[c]] >= h.key[v])
+            break;
+        h.node[i] = h.node[c];
+        h.pos[h.node[i]] = i;
+        i = c;
+    }
+    h.node[i] = v;
+    h.pos[v] = i;
+}
+static void heap_push_or_lower(MinHeap &h, uint32_t v) {
+    if (h.pos[v] == kInf) {
+        h.node[h.size] = v;
+        h.pos[v] = h.size;
+        heap_up(h, h.size++);
+    } else {
+        heap_up(h, h.pos[v]);
+    }
+}
+static uint32_t heap_pop(MinHeap &h) {
+    const uint32_t v = h.node[0];
+    h.pos[v] = kInf;
+    if (--h.size) {
+        h.node[0] = h.node[h.size];
+        heap_down(h, 0);
+    }
+    return v;
+}
+
+// Dijkstra over the same edges the game's expansions use (FUN_106ba9f0 / 106bab30 / 106bac70),
+// read from e.snap (each step at the cheapest it has been seen, see guide_check_records):
+//   v -> v + off[v&1][s] costing step[b] when b = rec[v].byte[s] and (b & mask) == mask, and
+//   crossings (type-5 hexes) relaxed through a hub: crossing -> hub 500, hub -> crossing 0. Every
+//   real crossing link costs 500 between two type-5 hexes, so the hub only ever makes routes
+//   cheaper: distances here are never above the game's, which is all the bound needs.
+// reverse = distances TO src (edges walked backwards). dist has n+1 entries (n = hub).
+static void dijkstra(const GuideGraph &e, uint32_t src, bool reverse, uint32_t *dist, MinHeap &h) {
+    const uint32_t n = e.count, hub = n;
+    for (uint32_t i = 0; i <= n; ++i) {
+        dist[i] = kInf;
+        h.pos[i] = kInf;
+    }
+    h.size = 0;
+    h.key = dist;
+    dist[src] = 0;
+    heap_push_or_lower(h, src);
+    while (h.size) {
+        if ((h.size & 0xFFF) == 0 && s_buildAbort)
+            return;
+        const uint32_t v = heap_pop(h);
+        const uint32_t dv = dist[v];
+        if (v == hub) {
+            const uint32_t c = reverse ? 500u : 0u;
+            for (uint32_t u = 0; u < n; ++u)
+                if (is_crossing(e.snap, u) && dv + c < dist[u]) {
+                    dist[u] = dv + c;
+                    heap_push_or_lower(h, u);
+                }
+            continue;
+        }
+        if (is_crossing(e.snap, v)) {
+            const uint32_t c = reverse ? 0u : 500u;
+            if (dv + c < dist[hub]) {
+                dist[hub] = dv + c;
+                heap_push_or_lower(h, hub);
+            }
+        }
+        if (!reverse) {
+            const uint8_t *rec = e.snap + static_cast<size_t>(v) * 8;
+            const int *o = e.off + (v & 1) * 6;
+            for (int s = 0; s < 6; ++s) {
+                const uint8_t b = rec[s];
+                if ((b & e.mask) != e.mask)
+                    continue;
+                const uint32_t u = v + static_cast<uint32_t>(o[s]);
+                if (u >= n)
+                    continue;
+                const uint32_t nd = dv + static_cast<uint32_t>(e.step[b]);
+                if (nd < dist[u]) {
+                    dist[u] = nd;
+                    heap_push_or_lower(h, u);
+                }
+            }
+        } else {
+            // Predecessors u of v: u + off[u&1][s] == v.
+            for (int p = 0; p < 2; ++p)
+                for (int s = 0; s < 6; ++s) {
+                    const uint32_t u = v - static_cast<uint32_t>(e.off[p * 6 + s]);
+                    if (u >= n || (u & 1) != static_cast<uint32_t>(p))
+                        continue;
+                    const uint8_t b = e.snap[static_cast<size_t>(u) * 8 + s];
+                    if ((b & e.mask) != e.mask)
+                        continue;
+                    const uint32_t nd = dv + static_cast<uint32_t>(e.step[b]);
+                    if (nd < dist[u]) {
+                        dist[u] = nd;
+                        heap_push_or_lower(h, u);
+                    }
+                }
+        }
+    }
+}
+
+struct BuildArgs {
+    GuideGraph *e;
+    uint32_t root;
+};
+static BuildArgs s_buildArgs = {};
+
+// Background: pick landmarks far apart and compute both tables for each.
+static DWORD build_inner(GuideGraph &e, uint32_t root, char *why, size_t whyLen) {
     __try {
-        free(e.portalQ);
-        free(e.portalR);
-        e = GuideGraph{};
+        const uint32_t n = e.count;
+        MinHeap h = {};
+        h.node = static_cast<uint32_t *>(malloc(sizeof(uint32_t) * (n + 1)));
+        h.pos = static_cast<uint32_t *>(malloc(sizeof(uint32_t) * (n + 1)));
+        uint32_t *tmp = static_cast<uint32_t *>(malloc(sizeof(uint32_t) * (n + 1)));
+        uint32_t *minD = static_cast<uint32_t *>(malloc(sizeof(uint32_t) * (n + 1)));
+        bool okAlloc = h.node && h.pos && tmp && minD;
+        if (okAlloc && !e.tab) {
+            e.tab = static_cast<uint32_t *>(malloc(sizeof(uint32_t) * 2 * kLand * (static_cast<size_t>(n) + 1)));
+            okAlloc = e.tab != nullptr;
+        }
+        DWORD result = 0;
+        if (!okAlloc) {
+            strcpy_s(why, whyLen, "out of memory");
+            result = 1;
+        } else {
+            // First landmark: the hex farthest from the root (the first target asked for).
+            dijkstra(e, root, false, tmp, h);
+            uint32_t best = root, bestD = 0;
+            for (uint32_t v = 0; v < n; ++v)
+                if (tmp[v] != kInf && tmp[v] > bestD) {
+                    bestD = tmp[v];
+                    best = v;
+                }
+            for (uint32_t v = 0; v <= n; ++v)
+                minD[v] = kInf;
+            for (int k = 0; k < kLand && !s_buildAbort; ++k) {
+                e.land[k] = best;
+                dijkstra(e, best, true, tmp, h);
+                for (uint32_t v = 0; v < n; ++v)
+                    e.tab[static_cast<size_t>(v) * 2 * kLand + kLand + k] = tmp[v];
+                dijkstra(e, best, false, tmp, h);
+                // Next landmark: the reachable hex farthest from all landmarks so far.
+                bestD = 0;
+                for (uint32_t v = 0; v < n; ++v) {
+                    const uint32_t d = tmp[v];
+                    e.tab[static_cast<size_t>(v) * 2 * kLand + k] = d;
+                    if (d < minD[v])
+                        minD[v] = d;
+                    if (minD[v] != kInf && minD[v] > bestD) {
+                        bestD = minD[v];
+                        best = v;
+                    }
+                }
+            }
+            if (s_buildAbort) {
+                strcpy_s(why, whyLen, "stopped");
+                result = 1;
+            }
+        }
+        free(h.node);
+        free(h.pos);
+        free(tmp);
+        free(minD);
+        return result;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        strcpy_s(why, whyLen, "memory fault while building");
+        return 1;
+    }
+}
+
+static DWORD WINAPI build_thread(LPVOID) {
+    GuideGraph &e = *s_buildArgs.e;
+    char why[64] = "";
+    LARGE_INTEGER t0, t1;
+    QueryPerformanceCounter(&t0);
+    const DWORD r = build_inner(e, s_buildArgs.root, why, sizeof(why));
+    QueryPerformanceCounter(&t1);
+    if (r == 0) {
+        InterlockedExchange(&e.state, 2);
+        Log("[twdll] [ARROW] exact guide READY: graph %p, %u hexes, %d landmarks, built in %.0f ms | step classes: %s",
+            e.graph,
+            e.count,
+            kLand,
+            hover_qpc_ms(t1.QuadPart - t0.QuadPart),
+            e.info);
+    } else {
+        InterlockedExchange(&e.state, 3);
+        Log("[twdll] [ARROW] exact guide OFF for graph %p: %s (vanilla search used)", e.graph, why);
+    }
+    return 0;
+}
+
+static void src_forget(GuideGraph &e);
+static void guide_free(GuideGraph &e) {
+    src_forget(e);
+    free(e.tab);
+    free(e.snap);
+    e = GuideGraph{};
+}
+
+static void guide_stop_build() {
+    if (s_buildThread) {
+        InterlockedExchange(&s_buildAbort, 1);
+        WaitForSingleObject(s_buildThread, 10000);
+        CloseHandle(s_buildThread);
+        s_buildThread = nullptr;
+        InterlockedExchange(&s_buildAbort, 0);
+    }
+}
+
+// Snapshot what the build needs. Plain data only (SEH). Returns a reason, or nullptr if usable.
+static const char *guide_snapshot(GuideGraph &e, const char *g) {
+    __try {
         e.graph = g;
-        const uint32_t w = *reinterpret_cast<const uint32_t *>(g + 0x6C);
-        const uint32_t cap = *reinterpret_cast<const uint32_t *>(g + 0xA4);
-        const uint32_t size = *reinterpret_cast<const uint32_t *>(g + 0xA8);
-        const uint8_t *recs = *reinterpret_cast<const uint8_t *const *>(g + 0xAC);
-        const uint8_t mask = *reinterpret_cast<const uint8_t *>(g + 0x7BC);
-        const int *step = reinterpret_cast<const int *>(g + 0x37C);
-        const int *off = reinterpret_cast<const int *>(g + 0x77C); // [parity * 6 + dir]
-        e.width = w;
-        e.count = size;
-        e.recs = recs;
-        e.mask = mask;
+        e.count = *reinterpret_cast<const uint32_t *>(g + 0xA8);
+        e.recs = *reinterpret_cast<const uint8_t *const *>(g + 0xAC);
+        e.mask = *reinterpret_cast<const uint8_t *>(g + 0x7BC);
         e.tableSum = table_sum(g);
-        if (w < 2 || w > 65535 || (w & 1))
-            return "grid width";
-        if (!recs || size < w || size % w || size > 16000000 || cap < size)
+        const uint32_t cap = *reinterpret_cast<const uint32_t *>(g + 0xA4);
+        const uint32_t w = *reinterpret_cast<const uint32_t *>(g + 0x6C);
+        std::memcpy(e.step, g + 0x37C, sizeof(e.step));
+        std::memcpy(e.off, g + 0x77C, sizeof(e.off));
+        if (!e.recs || w < 2 || e.count < w || e.count % w || e.count > 16000000 || cap < e.count)
             return "hex array";
-        const int iw = static_cast<int>(w);
-        const int oddEven[6] = {-iw, iw, -iw - 1, -iw + 1, -1, 1};
-        const int oddOdd[6] = {-iw, iw, -1, 1, iw - 1, iw + 1};
-        if (same_set(off, oddEven) && same_set(off + 6, oddOdd))
-            e.layout = 0;
-        else if (same_set(off, oddOdd) && same_set(off + 6, oddEven))
-            e.layout = 1;
-        else
-            return "neighbour layout";
-        // Only step classes that occur in the hex records can ever be taken.
         uint32_t uses[256] = {};
-        for (uint32_t i = 0; i < size; ++i) {
-            const uint8_t *rec = recs + static_cast<size_t>(i) * 8;
+        for (uint32_t i = 0; i < e.count; ++i) {
+            const uint8_t *rec = e.recs + static_cast<size_t>(i) * 8;
             for (int d = 0; d < 6; ++d)
                 ++uses[rec[d]];
         }
-        int minStep = 0x7FFFFFFF;
-        {
-            // Log line: passable classes, cheapest first: class=cost(steps on the map)
-            bool shown[256] = {};
-            int len = 0;
-            for (int k = 0; k < 12; ++k) {
-                int best = -1;
-                for (int b = 0; b < 256; ++b)
-                    if (!shown[b] && uses[b] && (b & mask) == mask && (best < 0 || step[b] < step[best]))
-                        best = b;
-                if (best < 0)
-                    break;
-                shown[best] = true;
-                const int n = snprintf(e.info + len,
-                                       sizeof(e.info) - len,
-                                       "%s%02X=%d(%u)",
-                                       len ? " " : "",
-                                       best,
-                                       step[best],
-                                       uses[best]);
-                if (n < 0 || len + n >= static_cast<int>(sizeof(e.info)) - 1)
-                    break;
-                len += n;
-            }
+        bool shown[256] = {};
+        int len = 0;
+        for (int k = 0; k < 12; ++k) {
+            int best = -1;
+            for (int b = 0; b < 256; ++b)
+                if (!shown[b] && uses[b] && (b & e.mask) == e.mask && (best < 0 || e.step[b] < e.step[best]))
+                    best = b;
+            if (best < 0)
+                break;
+            shown[best] = true;
+            const int nn = snprintf(e.info + len, sizeof(e.info) - len, "%s%02X=%d(%u)", len ? " " : "", best,
+                                    e.step[best], uses[best]);
+            if (nn < 0 || len + nn >= static_cast<int>(sizeof(e.info)) - 1)
+                break;
+            len += nn;
         }
-        for (int b = 0; b < 256; ++b) {
-            if (!uses[b] || (b & mask) != mask)
-                continue;
-            if (step[b] < 0)
-                return "negative step cost";
-            if (step[b] < minStep)
-                minStep = step[b];
-        }
-        if (minStep == 0x7FFFFFFF || minStep <= 0)
-            return "zero step cost";
-        e.minStep = minStep;
-        // Our hex distance must equal the game's own (FUN_10b97320) on a spread of hex pairs.
-        if (!g_hex_dist)
-            return "no distance function";
-        {
-            uint32_t seed = 12345;
-            for (int t = 0; t < 4000; ++t) {
-                seed = seed * 1103515245u + 12345u;
-                const uint32_t i = (seed >> 4) % size;
-                seed = seed * 1103515245u + 12345u;
-                uint32_t j = (seed >> 4) % size;
-                if (t % 4 == 0)
-                    j = i + (static_cast<uint32_t>(t / 4) % 7) - 3 + w * ((static_cast<uint32_t>(t / 4) / 7) % 7 - 3);
-                if (j >= size)
-                    continue;
-                int q1, r1, q2, r2;
-                to_cube(e.layout, i, w, q1, r1);
-                to_cube(e.layout, j, w, q2, r2);
-                const uint32_t ci = ((i / w) << 16) | (i % w), cj = ((j / w) << 16) | (j % w);
-                const int mine = cube_dist(q1, r1, q2, r2);
-                const int game = reinterpret_cast<HexDist_t>(g_hex_dist)(ci, cj);
-                if (mine != game)
-                    return "hex distance differs from the game's";
-            }
-        }
-        // Type-5 hexes, and no passable step that wraps around a map edge.
-        const uint32_t rows = size / w;
-        uint32_t portals = 0;
-        for (uint32_t i = 0; i < size; ++i) {
-            const uint8_t *rec = recs + static_cast<size_t>(i) * 8;
-            if ((*reinterpret_cast<const uint16_t *>(rec + 6) & 0xF000) == 0x5000)
-                ++portals;
-            const uint32_t x = i % w, y = i / w;
-            if (x != 0 && x != w - 1 && y != 0 && y != rows - 1)
-                continue;
-            const int *o = off + (i & 1) * 6;
-            for (int s = 0; s < 6; ++s) {
-                if ((rec[s] & mask) != mask)
-                    continue;
-                const int d = o[s];
-                const bool left = d == -1 || d == -iw - 1 || d == iw - 1;
-                const bool right = d == 1 || d == -iw + 1 || d == iw + 1;
-                const bool up = d == -iw || d == -iw - 1 || d == -iw + 1;
-                const bool down = d == iw || d == iw - 1 || d == iw + 1;
-                if ((x == 0 && left) || (x == w - 1 && right) || (y == 0 && up) ||
-                    (y == rows - 1 && down))
-                    return "passable map edge";
-            }
-        }
-        if (portals) {
-            e.portalQ = static_cast<int *>(malloc(sizeof(int) * portals));
-            e.portalR = static_cast<int *>(malloc(sizeof(int) * portals));
-            if (!e.portalQ || !e.portalR)
-                return "out of memory";
-            uint32_t k = 0;
-            for (uint32_t i = 0; i < size && k < portals; ++i) {
-                const uint8_t *rec = recs + static_cast<size_t>(i) * 8;
-                if ((*reinterpret_cast<const uint16_t *>(rec + 6) & 0xF000) == 0x5000) {
-                    to_cube(e.layout, i, w, e.portalQ[k], e.portalR[k]);
-                    ++k;
-                }
-            }
-        }
-        e.portals = portals;
-        e.target = -1;
-        e.ok = true;
+        for (int b = 0; b < 256; ++b)
+            if (uses[b] && (b & e.mask) == e.mask && (e.step[b] < 0 || e.step[b] >= 0x01000000))
+                return "step cost out of range";
+        e.recsSum = recs_sum(e.recs, e.count);
+        e.snap = static_cast<uint8_t *>(malloc(static_cast<size_t>(e.count) * 8));
+        if (!e.snap)
+            return "out of memory";
+        std::memcpy(e.snap, e.recs, static_cast<size_t>(e.count) * 8);
         return nullptr;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        e.ok = false;
         return "memory fault";
     }
 }
 
-// Once per search: re-check the cheap parts, redo the full check if the graph changed.
+// ---------------------------------------------------------------------------
+// Source table: cheapest cost from the arrow's start hex S to every hex, on the same
+// "cheapest ever seen" copy (so it never exceeds the real cost). Built in the background (one
+// Dijkstra, ~0.1-0.3 s) whenever the start changes; used only while the copy is unchanged
+// (version) and only for the graph it was built for.
+// ---------------------------------------------------------------------------
+static uint32_t *s_srcDist = nullptr;  // read by the search (main thread)
+static uint32_t *s_srcBuild = nullptr; // written by the build thread
+static uint32_t *s_srcHeapNode = nullptr, *s_srcHeapPos = nullptr;
+static uint32_t s_srcCap = 0;
+static bool s_srcReady = false;
+static GuideGraph *s_srcGraph = nullptr;
+static LONG s_srcVersion = -1;
+static uint32_t s_srcNode = kInf;
+static volatile uint32_t s_wantSrc = kInf; // start hex seen in the last guided main search
+static HANDLE s_srcThread = nullptr;
+static volatile LONG s_srcDone = 0;
+static GuideGraph *s_srcBuildGraph = nullptr;
+static LONG s_srcBuildVersion = 0;
+static uint32_t s_srcBuildNode = kInf;
+static LONG s_srcLogs = 0;
+
+static DWORD src_inner(GuideGraph &e, uint32_t src) {
+    __try {
+        MinHeap h = {s_srcHeapNode, s_srcHeapPos, 0, nullptr};
+        dijkstra(e, src, false, s_srcBuild, h);
+        return s_buildAbort ? 1 : 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 1;
+    }
+}
+
+static DWORD WINAPI src_thread(LPVOID) {
+    if (src_inner(*s_srcBuildGraph, s_srcBuildNode) == 0)
+        InterlockedExchange(&s_srcDone, 1);
+    else
+        InterlockedExchange(&s_srcDone, 2);
+    return 0;
+}
+
+static void src_stop() {
+    if (s_srcThread) {
+        InterlockedExchange(&s_buildAbort, 1);
+        WaitForSingleObject(s_srcThread, 10000);
+        CloseHandle(s_srcThread);
+        s_srcThread = nullptr;
+        InterlockedExchange(&s_buildAbort, 0);
+    }
+    s_srcDone = 0;
+}
+
+// Main thread, once per search: publish a finished build, start a new one if the start moved.
+static void src_update(GuideGraph &e) {
+    if (s_srcThread && s_srcDone) {
+        WaitForSingleObject(s_srcThread, INFINITE);
+        CloseHandle(s_srcThread);
+        s_srcThread = nullptr;
+        if (s_srcDone == 1) {
+            uint32_t *t = s_srcDist;
+            s_srcDist = s_srcBuild;
+            s_srcBuild = t;
+            s_srcGraph = s_srcBuildGraph;
+            s_srcVersion = s_srcBuildVersion;
+            s_srcNode = s_srcBuildNode;
+            s_srcReady = true;
+            if (InterlockedIncrement(&s_srcLogs) <= 10)
+                Log("[twdll] [ARROW] source table ready for start hex %u", s_srcNode);
+        }
+        s_srcDone = 0;
+    }
+    const uint32_t want = s_wantSrc;
+    if (s_srcThread || want == kInf || want >= e.count)
+        return;
+    if (s_srcReady && s_srcGraph == &e && s_srcVersion == e.version && s_srcNode == want)
+        return;
+    const uint32_t need = e.count + 1;
+    if (s_srcCap < need) {
+        free(s_srcDist);
+        free(s_srcBuild);
+        free(s_srcHeapNode);
+        free(s_srcHeapPos);
+        s_srcReady = false;
+        s_srcDist = static_cast<uint32_t *>(malloc(sizeof(uint32_t) * need));
+        s_srcBuild = static_cast<uint32_t *>(malloc(sizeof(uint32_t) * need));
+        s_srcHeapNode = static_cast<uint32_t *>(malloc(sizeof(uint32_t) * need));
+        s_srcHeapPos = static_cast<uint32_t *>(malloc(sizeof(uint32_t) * need));
+        if (!s_srcDist || !s_srcBuild || !s_srcHeapNode || !s_srcHeapPos) {
+            s_srcCap = 0;
+            return;
+        }
+        s_srcCap = need;
+    }
+    s_srcBuildGraph = &e;
+    s_srcBuildVersion = e.version;
+    s_srcBuildNode = want;
+    s_srcDone = 0;
+    s_srcThread = CreateThread(nullptr, 0, src_thread, nullptr, 0, nullptr);
+}
+
+// A graph entry is being freed or reused: drop any source table tied to it.
+static void src_forget(GuideGraph &e) {
+    if (s_srcThread && s_srcBuildGraph == &e)
+        src_stop();
+    if (s_srcGraph == &e) {
+        s_srcReady = false;
+        s_srcGraph = nullptr;
+    }
+}
+
+static void src_free() {
+    src_stop();
+    free(s_srcDist);
+    free(s_srcBuild);
+    free(s_srcHeapNode);
+    free(s_srcHeapPos);
+    s_srcDist = s_srcBuild = s_srcHeapNode = s_srcHeapPos = nullptr;
+    s_srcCap = 0;
+    s_srcReady = false;
+    s_srcGraph = nullptr;
+    s_wantSrc = kInf;
+}
+
 static bool guide_check_same(const GuideGraph &e, const char *g) {
     __try {
         return e.graph == g && e.mask == *reinterpret_cast<const uint8_t *>(g + 0x7BC) &&
-               e.width == *reinterpret_cast<const uint32_t *>(g + 0x6C) &&
                e.count == *reinterpret_cast<const uint32_t *>(g + 0xA8) &&
                e.recs == *reinterpret_cast<const uint8_t *const *>(g + 0xAC) &&
                e.tableSum == table_sum(g);
@@ -616,50 +870,175 @@ static bool guide_check_same(const GuideGraph &e, const char *g) {
     }
 }
 
-static bool guide_ready(const char *g) {
+// Once per search. Starts a background build for a graph seen for the first time (or changed).
+static bool guide_ready(const char *g, int target) {
     const LONG serial = s_searchSerial;
-    if (s_cur->serial == serial && s_cur->graph == g)
-        return s_cur->ok;
+    if (s_cur && s_cur->serial == serial && s_cur->graph == g)
+        return s_cur->state == 2;
     GuideGraph *e = nullptr;
     for (GuideGraph &c : s_ggs)
-        if (c.graph == g) {
+        if (c.graph == g && c.state != 0)
             e = &c;
-            break;
+    if (e && e->state == 1) // still building
+        return false;
+    if (e && e->state == 4) { // records got cheaper: rebuild on the merged copy, same graph
+        if (s_buildThread) {
+            if (WaitForSingleObject(s_buildThread, 0) != WAIT_OBJECT_0)
+                return false;
+            CloseHandle(s_buildThread);
+            s_buildThread = nullptr;
         }
+        e->state = 1;
+        s_buildArgs.e = e;
+        s_buildArgs.root = static_cast<uint32_t>(target) < e->count ? static_cast<uint32_t>(target) : e->land[0];
+        s_buildThread = CreateThread(nullptr, 0, build_thread, nullptr, 0, nullptr);
+        if (!s_buildThread)
+            e->state = 3;
+        return false;
+    }
+    if (e && !guide_check_same(*e, g)) {
+        guide_stop_build();
+        guide_free(*e);
+        e = nullptr;
+    }
     if (!e) {
-        e = &s_ggs[s_ggNext++ % 4];
-        e->graph = nullptr;
-    }
-    if (!guide_check_same(*e, g)) {
-        LARGE_INTEGER t0, t1;
-        QueryPerformanceCounter(&t0);
-        const char *why = guide_setup_inner(*e, g);
-        QueryPerformanceCounter(&t1);
-        e->graph = g;
-        if (InterlockedIncrement(&s_guideLogs) <= 20) {
-            if (why)
-                Log("[twdll] [ARROW] exact guide OFF for graph %p: %s (vanilla search used) | step classes: %s",
-                    g,
-                    why,
-                    e->info);
-            else
-                Log("[twdll] [ARROW] exact guide ON: graph %p, %u x %u hexes, mask %02X, cheapest step %d, "
-                    "layout %s, %u crossing hexes, checked in %.1f ms | step classes: %s",
-                    g,
-                    e->width,
-                    e->count / e->width,
-                    static_cast<unsigned int>(e->mask),
-                    e->minStep,
-                    e->layout == 0 ? "odd-q" : "even-q",
-                    e->portals,
-                    hover_qpc_ms(t1.QuadPart - t0.QuadPart),
-                    e->info);
+        if (s_buildThread) { // another graph is building; one at a time
+            if (WaitForSingleObject(s_buildThread, 0) != WAIT_OBJECT_0)
+                return false;
+            CloseHandle(s_buildThread);
+            s_buildThread = nullptr;
         }
+        e = (s_ggs[0].state == 0 || s_ggs[0].state == 3) ? &s_ggs[0] : &s_ggs[1];
+        guide_free(*e);
+        const char *why = guide_snapshot(*e, g);
+        if (why || static_cast<uint32_t>(target) >= e->count) {
+            e->state = 3;
+            if (InterlockedIncrement(&s_guideLogs) <= 20)
+                Log("[twdll] [ARROW] exact guide OFF for graph %p: %s (vanilla search used)", g, why ? why : "target");
+            return false;
+        }
+        e->state = 1;
+        s_buildArgs.e = e;
+        s_buildArgs.root = static_cast<uint32_t>(target);
+        s_buildThread = CreateThread(nullptr, 0, build_thread, nullptr, 0, nullptr);
+        if (!s_buildThread)
+            e->state = 3;
+        if (InterlockedIncrement(&s_guideLogs) <= 20)
+            Log("[twdll] [ARROW] exact guide: building landmark tables for graph %p in the background", g);
+        return false;
     }
+    if (e->state != 2)
+        return false;
     e->serial = serial;
     e->target = -1;
     s_cur = e;
-    return e->ok;
+    src_update(*e);
+    return true;
+}
+
+// The hex records change while playing (seen: step type C0 count 41193 -> 44450). The tables stay
+// valid as long as no step got CHEAPER: a dearer or blocked step can only raise the real cost,
+// and the bound is a lower bound. So on a change, compare with the copy the tables were built from:
+//   - only dearer / blocked steps (and crossings removed): keep the tables, accept the new copy
+//   - any step cheaper, newly passable, or a new crossing: tables off and rebuilt
+// Checked before every arrow route (at most every 100 ms) and at drag start.
+static LONG s_mapChangeLogs = 0;
+static LONG s_mapKept = 0, s_mapRebuilt = 0;
+
+static int diff_inner(GuideGraph &e, uint32_t &changedHexes, uint32_t &cheaper, uint32_t &dearer, char *sample,
+                      size_t sampleLen) {
+    __try {
+        const uint8_t *now = e.recs;
+        int len = 0;
+        for (uint32_t i = 0; i < e.count; ++i) {
+            const uint8_t *a = e.snap + static_cast<size_t>(i) * 8;
+            const uint8_t *b = now + static_cast<size_t>(i) * 8;
+            if (std::memcmp(a, b, 8) == 0)
+                continue;
+            ++changedHexes;
+            uint32_t ch = 0, de = 0;
+            char before[64] = "";
+            snprintf(before, sizeof(before), "%02X%02X%02X%02X%02X%02X/%04X", a[0], a[1], a[2], a[3], a[4], a[5],
+                     *reinterpret_cast<const uint16_t *>(a + 6));
+            uint8_t *m = e.snap + static_cast<size_t>(i) * 8; // == a: merged in place
+            for (int d = 0; d < 6; ++d) {
+                if (a[d] == b[d])
+                    continue;
+                const bool pa = (a[d] & e.mask) == e.mask, pb = (b[d] & e.mask) == e.mask;
+                if (pb && (!pa || e.step[b[d]] < e.step[a[d]])) {
+                    ++ch;
+                    m[d] = b[d]; // keep the cheapest version of this step
+                } else {
+                    ++de;
+                }
+            }
+            const bool ca = (*reinterpret_cast<const uint16_t *>(a + 6) & 0xF000) == 0x5000;
+            const bool cb = (*reinterpret_cast<const uint16_t *>(b + 6) & 0xF000) == 0x5000;
+            if (cb && !ca) {
+                ++ch;
+                *reinterpret_cast<uint16_t *>(m + 6) =
+                    static_cast<uint16_t>((*reinterpret_cast<uint16_t *>(m + 6) & 0x0FFF) | 0x5000);
+            }
+            cheaper += ch;
+            dearer += de;
+            if (changedHexes <= 6 && len >= 0 && static_cast<size_t>(len) < sampleLen) {
+                const int n = snprintf(sample + len,
+                                       sampleLen - len,
+                                       "%s%u:%s->%02X%02X%02X%02X%02X%02X/%04X",
+                                       len ? " " : "",
+                                       i,
+                                       before,
+                                       b[0], b[1], b[2], b[3], b[4], b[5], *reinterpret_cast<const uint16_t *>(b + 6));
+                if (n > 0)
+                    len += n;
+            }
+        }
+        return 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
+}
+
+static void guide_check_records() {
+    for (GuideGraph &e : s_ggs) {
+        if (e.state != 2 || !e.snap)
+            continue;
+        bool same = false;
+        __try {
+            same = recs_sum(e.recs, e.count) == e.recsSum;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            same = false;
+        }
+        if (same)
+            continue;
+        uint32_t changed = 0, cheaper = 0, dearer = 0;
+        char sample[400] = "";
+        const int r = diff_inner(e, changed, cheaper, dearer, sample, sizeof(sample));
+        __try {
+            e.recsSum = recs_sum(e.recs, e.count);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            e.recsSum = 0;
+        }
+        if (r != 0) {
+            e.state = 3;
+            e.graph = nullptr;
+            continue;
+        }
+        if (cheaper == 0) {
+            // Only dearer than the cheapest seen: the tables stay a valid lower bound.
+            ++s_mapKept;
+            if (InterlockedIncrement(&s_mapChangeLogs) <= 40)
+                Log("[twdll] [ARROW] map changed: %u hexes, %u steps dearer than the cheapest seen, 0 cheaper -> tables kept | %s",
+                    changed, dearer, sample);
+            continue;
+        }
+        InterlockedIncrement(&e.version); // the source table (built on the old copy) is no longer valid
+        e.state = 4; // rebuilt on the next search, on the merged (cheapest-ever) copy
+        ++s_mapRebuilt;
+        if (InterlockedIncrement(&s_mapChangeLogs) <= 40)
+            Log("[twdll] [ARROW] map changed: %u hexes, %u steps cheaper, %u dearer -> rebuilding | %s",
+                changed, cheaper, dearer, sample);
+    }
 }
 
 static int guide_h(void *graph, int idx, int target) {
@@ -667,60 +1046,62 @@ static int guide_h(void *graph, int idx, int target) {
     if (g_guideThread == 0 || g_guideThread != GetCurrentThreadId())
         return h;
     ++s_guideCalls;
-    if (s_guideRaw < 6) {
+    if (s_guideRaw < 2) {
         ++s_guideRaw;
         Log("[twdll] [ARROW] game heuristic value: hex %d -> target %d = %d (0x%08X)",
             idx, target, h, static_cast<unsigned int>(h));
     }
     const char *g = static_cast<const char *>(graph);
-    if (!g || !guide_ready(g))
+    if (!g || !guide_ready(g, target))
         return h;
+    GuideGraph &e = *s_cur;
     const uint32_t ui = static_cast<uint32_t>(idx), ut = static_cast<uint32_t>(target);
-    if (ui >= s_cur->count || ut >= s_cur->count)
+    if (ui >= e.count || ut >= e.count)
         return h;
-    if (s_cur->target != target) {
-        s_cur->target = target;
-        to_cube(s_cur->layout, ut, s_cur->width, s_cur->targetQ, s_cur->targetR);
-        s_cur->targetZone =
-            *reinterpret_cast<const uint16_t *>(s_cur->recs + static_cast<size_t>(ut) * 8 + 6) & 0xFFF;
-        int best = 0x7FFFFFFF;
-        for (uint32_t k = 0; k < s_cur->portals; ++k) {
-            const int d = cube_dist(s_cur->portalQ[k], s_cur->portalR[k], s_cur->targetQ, s_cur->targetR);
-            if (d < best)
-                best = d;
+    if (e.target != target) {
+        e.target = target;
+        const uint32_t *t = e.tab + static_cast<size_t>(ut) * 2 * kLand;
+        for (int k = 0; k < kLand; ++k) {
+            e.tF[k] = t[k];
+            e.tB[k] = t[kLand + k];
         }
-        long long pb = s_cur->portals ? 500LL + static_cast<long long>(s_cur->minStep) * best : 0x3FFFFFFFLL;
-        s_cur->portalBound = pb > 0x3FFFFFFF ? 0x3FFFFFFF : static_cast<int>(pb);
+        // The game's own value AT the goal (zone table entry of the goal with itself).
+        e.targetZone = reinterpret_cast<Heur_t>(g_orig_heur)(graph, target, target);
     }
-    const int zone =
-        *reinterpret_cast<const uint16_t *>(s_cur->recs + static_cast<size_t>(ui) * 8 + 6) & 0xFFF;
-    if (zone != s_cur->targetZone)
-        return h; // other landmass: the game's own value only
-    int q, r;
-    to_cube(s_cur->layout, ui, s_cur->width, q, r);
-    long long add = static_cast<long long>(s_cur->minStep) * cube_dist(q, r, s_cur->targetQ, s_cur->targetR);
-    if (add > s_cur->portalBound)
-        add = s_cur->portalBound;
+    // Only where the game's value equals its value at the goal (0x7FFFFFFF everywhere in the logs):
+    // there the game's part is the same constant as at the goal, so priority order is decided by
+    // cost + our bound alone, and our bound is 0 at the goal. Anywhere else: the game's value only.
+    if (h != e.targetZone)
+        return h;
+    // Landmark bound (triangle inequality): cost(n -> T) >= d(L, T) - d(L, n) and
+    //                                       cost(n -> T) >= d(n, L) - d(T, L).
+    uint32_t add = 0;
+    const uint32_t *row = e.tab + static_cast<size_t>(ui) * 2 * kLand;
+    // Source table: cost(hex -> goal) >= d(S, goal) - d(S, hex), S = where the arrow starts.
+    // Exact for every hex on a cheapest route from S, so the search stays on the route.
+    if (s_srcReady && s_srcGraph == &e && s_srcVersion == e.version) {
+        const uint32_t dT = s_srcDist[ut], dn = s_srcDist[ui];
+        if (dT != kInf && dn != kInf && dT > dn)
+            add = dT - dn;
+    }
+    for (int k = 0; k < kLand; ++k) {
+        const uint32_t ln = row[k], nl = row[kLand + k];
+        if (e.tF[k] != kInf && ln != kInf && e.tF[k] > ln && e.tF[k] - ln > add)
+            add = e.tF[k] - ln;
+        if (nl != kInf && e.tB[k] != kInf && nl > e.tB[k] && nl - e.tB[k] > add)
+            add = nl - e.tB[k];
+    }
     ++s_guideUsed;
-    if (s_guideSample < 8) {
+    if (s_guideSample < 4) {
         ++s_guideSample;
-        Log("[twdll] [ARROW] guide sample: hex %d -> target %d, game value %d, added %lld",
-            idx, target, h, add);
+        Log("[twdll] [ARROW] guide sample: hex %d -> target %d, game value %d, added %u", idx, target, h, add);
     }
     // The heap compares priority = cost + heuristic as UNSIGNED 32-bit (FUN_106b7e50 / 106b7e60),
-    // and the game's own value is the same for every hex of the landmass. Adding our bound keeps
-    // the order exact as long as cost + value + bound never wraps past 2^32 for one hex but not
-    // another:
-    //  - value small enough that value + bound + 0x10000000 (cost headroom) stays below 2^32, or
-    //  - value = -k with k <= cheapest step and <= 500: every hex but the start has cost >= k, so
-    //    all of them wrap the same way (vanilla's start hex already sits at -k).
-    // Anything else: the game's value alone.
+    // and the game's own value is the same for every hex of the landmass (0x7FFFFFFF in the log).
+    // Adding the bound keeps the order exact as long as nothing wraps past 2^32.
     const unsigned long long H = static_cast<uint32_t>(h);
-    const unsigned long long A = static_cast<unsigned long long>(add);
-    const unsigned long long k = 0x100000000ULL - H;
-    if (H + A + 0x10000000ULL <= 0xFFFFFFFFULL ||
-        (H > 0xFFFF0000ULL && k <= static_cast<unsigned long long>(s_cur->minStep) && k <= 500ULL))
-        return static_cast<int>(static_cast<uint32_t>(H + A));
+    if (H + add + 0x10000000ULL <= 0xFFFFFFFFULL)
+        return static_cast<int>(static_cast<uint32_t>(H + add));
     --s_guideUsed;
     return h;
 }
@@ -738,6 +1119,16 @@ static int __fastcall guide_site_b(void *graph, void * /*edx*/, int idx, int tar
 typedef void *(__thiscall *Loop_t)(
     void *s, void *res, uint32_t a1, uint32_t a2, void *goal, uint32_t a4, void *a5);
 
+static void note_start(void *s) {
+    __try {
+        const uint32_t size = *reinterpret_cast<const uint32_t *>(static_cast<const char *>(s) + 8);
+        const uint32_t *data = *reinterpret_cast<const uint32_t *const *>(static_cast<const char *>(s) + 0xC);
+        if (size == 1 && data)
+            s_wantSrc = data[0];
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
 static void *guided_loop(int slot,
                          void *s,
                          void *res,
@@ -753,6 +1144,8 @@ static void *guided_loop(int slot,
     if (guided) {
         InterlockedIncrement(&s_searchSerial); // re-check the graph once per search
         g_guideThread = tid;
+        if (slot == 4 && g_inArrow)
+            note_start(s); // the arrow's main search: its open list holds just the start hex
     }
     void *r = reinterpret_cast<Loop_t>(g_loopOrig[slot])(s, res, a1, a2, goal, a4, a5);
     if (guided)
@@ -1108,9 +1501,17 @@ static uint32_t __fastcall drag_site_b(
     if (now - s_memoTick > 300 || s_memoGen != g_hover_gen || now - s_memoStart > 2000) {
         s_memoStart = now;
         memo_clear(); // new drag, or something moved since the saved answers
+        guide_check_records();
         s_memoGen = g_hover_gen;
     }
     s_memoTick = now;
+    {
+        static DWORD s_lastMapCheck = 0;
+        if (now - s_lastMapCheck >= 100) {
+            s_lastMapCheck = now;
+            guide_check_records();
+        }
+    }
     g_inArrow = 1;
     const uint32_t r = drag_measure(1, pf, army, cell, out, ctx);
     g_inArrow = 0;
@@ -1235,7 +1636,6 @@ void install_overlay_fix() {
     for (int i = 0; i < kLoops; ++i)
         g_loopOrig[i] = base + (kLoopFn[i] - GH);
     g_popOrig = base + (FN_HEAP_POP - GH);
-    g_hex_dist = base + (FN_HEX_DIST - GH);
     g_orig_refine = base + (FN_REFINE_SEARCH - GH);
     {
         char path[MAX_PATH];
@@ -1300,12 +1700,11 @@ void uninstall_overlay_fix() {
     g_guideThread = 0;
     g_guideWant = 0;
     memo_clear();
-    for (GuideGraph &c : s_ggs) {
-        free(c.portalQ);
-        free(c.portalR);
-        c = GuideGraph{};
-    }
-    s_cur = &s_ggs[0];
+    src_free();
+    guide_stop_build();
+    for (GuideGraph &c : s_ggs)
+        guide_free(c);
+    s_cur = nullptr;
     g_installed = false;
     Log("[twdll] [OVERLAY_FIX] restored original code");
 }
